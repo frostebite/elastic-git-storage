@@ -54,25 +54,27 @@ You're done. Git LFS will now use elastic-git-storage for all large file transfe
 
 ## Platform-native pointer envelope (one-command adoption)
 
-GitHub's server-side pre-receive hook scans newly pushed blobs for standard
-Git LFS pointers (`version https://git-lfs.github.com/spec/v1`) and rejects
-pushes whose objects are not in GitHub's LFS store (`GH008`). When LFS objects
-live in the platform store, GitHub never has them.
+GitHub's server-side pre-receive hook scans newly pushed blobs for LFS
+pointer payloads and rejects pushes whose objects are not in GitHub's LFS
+store (`GH008`). When LFS objects live in the platform store, GitHub never has
+them. The detector is content-based: it matches the literal `oid sha256:`
+line regardless of the pointer's first line, so the legacy v1 envelope was
+still rejected on repositories with an active GitHub LFS hook.
 
-`elastic-git-storage` can store tracked LFS pointers in a platform-native
+`elastic-git-storage` stores tracked LFS pointers in a platform-native
 envelope instead:
 
 ```
-platform-lfs-pointer v1
-oid sha256:<64 hex>
+platform-lfs-pointer v2
+oid-sha256 <64 hex>
 size <bytes>
 ```
 
-GitHub's pointer detector does not classify this envelope as a Git LFS pointer,
-while git-lfs and this tool can still read and materialize the object. The
-oid/size payload and any extension lines are preserved losslessly. Existing
-standard pointers remain readable forever; non-pointer content passes through
-unchanged.
+GitHub's pointer detector does not classify this envelope as a Git LFS
+pointer, while git-lfs and this tool can still read and materialize the
+object. The oid/size payload and any extension lines are preserved losslessly.
+Legacy `platform-lfs-pointer v1` envelopes and standard pointers remain
+readable forever; non-pointer content passes through unchanged.
 
 ### Enable in one command
 
@@ -140,8 +142,10 @@ transfer-agent settings are preserved.
 - `filter-process` is a long-running Git filter-process driver in Go. It starts
   one `git-lfs filter-process` child and proxies the filter protocol. On clean,
   a standard pointer emitted by git-lfs is rewritten to
-  `platform-lfs-pointer v1`; on smudge, an envelope pointer is rewritten back
-  to a standard pointer before git-lfs materializes the object. Legacy standard
+  `platform-lfs-pointer v2`; on smudge, an envelope pointer is rewritten back
+  to a standard pointer before git-lfs materializes the object. Legacy v1
+  envelopes are also accepted on smudge and pass through unchanged by the
+  clean rewrite until the file is next modified. Legacy standard
   pointers, envelope pointers on the wrong direction, and non-pointer content
   pass through unchanged. Large non-pointer content is streamed without
   buffering.

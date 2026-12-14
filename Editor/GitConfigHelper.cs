@@ -182,7 +182,7 @@ namespace Frostebite.ElasticGitStorage.Editor
         /// Runs <c>elastic-git-storage enable --repo ...</c> to configure the
         /// filter driver, install the envelope-aware pre-push hook, and
         /// convert existing tracked pointer blobs in the index to the
-        /// platform-lfs-pointer v1 envelope.
+        /// platform-lfs-pointer v2 envelope.
         /// </summary>
         public static (int exitCode, string stdout, string stderr) EnablePlatformPointers(
             string binaryPath,

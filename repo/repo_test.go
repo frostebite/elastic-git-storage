@@ -179,11 +179,11 @@ func (r *testRepo) addPointerToIndex(rel string, ptrData []byte, worktreeData []
 func makePointer(format pointer.Format, data []byte) (oid string, ptr []byte) {
 	sum := sha256.Sum256(data)
 	oid = hex.EncodeToString(sum[:])
-	header := pointer.StandardHeader
 	if format == pointer.FormatEnvelope {
-		header = pointer.EnvelopeHeader
+		text := fmt.Sprintf("%s\noid-sha256 %s\nsize %d\n", pointer.EnvelopeHeader, oid, len(data))
+		return oid, []byte(text)
 	}
-	text := fmt.Sprintf("%s\noid sha256:%s\nsize %d\n", header, oid, len(data))
+	text := fmt.Sprintf("%s\noid sha256:%s\nsize %d\n", pointer.StandardHeader, oid, len(data))
 	return oid, []byte(text)
 }
 
@@ -679,8 +679,8 @@ while read old new ref; do
     [ "$type" = "blob" ] || continue
     size=$(git cat-file -s "$oid" 2>/dev/null) || continue
     [ "$size" -le 1024 ] || continue
-    if git cat-file blob "$oid" 2>/dev/null | head -n1 | grep -q "git-lfs.github.com/spec/v1"; then
-      echo "GH008 simulated: standard LFS pointer $oid rejected" >&2
+    if git cat-file blob "$oid" 2>/dev/null | grep -q "^oid sha256:"; then
+      echo "GH008 simulated: LFS pointer $oid rejected" >&2
       exit 1
     fi
   done
@@ -754,6 +754,9 @@ func extractOid(ptr string) string {
 	for _, line := range strings.Split(ptr, "\n") {
 		if strings.HasPrefix(line, "oid sha256:") {
 			return strings.TrimPrefix(line, "oid sha256:")
+		}
+		if strings.HasPrefix(line, "oid-sha256 ") {
+			return strings.TrimPrefix(line, "oid-sha256 ")
 		}
 	}
 	return ""

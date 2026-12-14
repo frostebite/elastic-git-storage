@@ -325,7 +325,7 @@ namespace Frostebite.ElasticGitStorage.Editor
             EditorGUI.indentLevel++;
 
             EditorGUILayout.LabelField(
-                "Stores tracked LFS pointers as platform-lfs-pointer v1 envelopes so " +
+                "Stores tracked LFS pointers as platform-lfs-pointer v2 envelopes so " +
                 "GitHub never rejects pushes with GH008. Works in the main repo or any submodule.");
 
             EditorGUILayout.BeginHorizontal();
@@ -612,7 +612,7 @@ namespace Frostebite.ElasticGitStorage.Editor
                     "Enable platform pointer envelopes in:\n" + repoRoot +
                     "\n\nThis configures the git filter driver, installs the chained " +
                     "pre-push hook, and converts tracked LFS pointer blobs in the index " +
-                    "to platform-lfs-pointer v1 envelopes in one commit. The working " +
+                    "to platform-lfs-pointer v2 envelopes in one commit. The working " +
                     "tree is not modified.",
                     "Enable",
                     "Cancel"))
@@ -667,7 +667,7 @@ namespace Frostebite.ElasticGitStorage.Editor
                     "\n\nThis applies to the main repository and every initialized " +
                     "submodule recursively: configures the git filter driver, installs " +
                     "the chained envelope-aware pre-push hook, and converts tracked LFS " +
-                    "pointer blobs in each repository's index to platform-lfs-pointer v1 " +
+                    "pointer blobs in each repository's index to platform-lfs-pointer v2 " +
                     "envelopes in one commit per repository. Uninitialized submodules are " +
                     "skipped. Working trees are not modified.",
                     "Enable Workspace",

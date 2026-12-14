@@ -9,7 +9,8 @@ import (
 const (
 	testOid = "3733cd977ff8eb18b987357e22ced99f46097f31ecb239e878ae63760e83e4d5"
 	stdPtr  = "version https://git-lfs.github.com/spec/v1\noid sha256:" + testOid + "\nsize 5\n"
-	envPtr  = "platform-lfs-pointer v1\noid sha256:" + testOid + "\nsize 5\n"
+	envPtr  = "platform-lfs-pointer v2\noid-sha256 " + testOid + "\nsize 5\n"
+	envV1   = "platform-lfs-pointer v1\noid sha256:" + testOid + "\nsize 5\n"
 )
 
 func TestParseStandardAndEnvelope(t *testing.T) {
@@ -37,6 +38,9 @@ func TestToEnvelopeAndBack(t *testing.T) {
 	if string(out) != envPtr {
 		t.Fatalf("unexpected envelope:\n%s", out)
 	}
+	if bytes.Contains(out, []byte("oid sha256:")) {
+		t.Fatalf("envelope must not contain the GitHub-detected oid sha256 line:\n%s", out)
+	}
 	// Idempotent on an envelope.
 	out2, changed2, err := ToEnvelope(out)
 	if err != nil || changed2 || !bytes.Equal(out2, out) {
@@ -62,7 +66,8 @@ func TestExtensionLinesPreserved(t *testing.T) {
 	if err != nil || !changed {
 		t.Fatalf("ToEnvelope: %v changed=%v", err, changed)
 	}
-	if string(out) != strings.Replace(in, StandardHeader, EnvelopeHeader, 1) {
+	want := "platform-lfs-pointer v2\next-0-author name\noid-sha256 " + testOid + "\nsize 12\n"
+	if string(out) != want {
 		t.Fatalf("extension lines not preserved:\n%s", out)
 	}
 }
@@ -122,5 +127,23 @@ func TestOidValidation(t *testing.T) {
 	}
 	if IsValidOid(strings.ToUpper(testOid)) || IsValidOid(testOid[:63]) || IsValidOid(testOid+"0") {
 		t.Fatal("expected invalid oids")
+	}
+}
+
+func TestLegacyV1EnvelopeIsReadable(t *testing.T) {
+	p, err := Parse([]byte(envV1))
+	if err != nil {
+		t.Fatalf("parse v1 envelope: %v", err)
+	}
+	if p.Format != FormatEnvelope || p.Oid != testOid || p.Size != 5 {
+		t.Fatalf("unexpected v1 envelope: %+v", p)
+	}
+	back, changed, err := ToStandard([]byte(envV1))
+	if err != nil || !changed || string(back) != stdPtr {
+		t.Fatalf("v1 envelope -> standard: changed=%v err=%v out=%q", changed, err, back)
+	}
+	same, changed, err := ToEnvelope([]byte(envV1))
+	if err != nil || changed || string(same) != envV1 {
+		t.Fatalf("v1 envelope should pass through ToEnvelope unchanged: changed=%v err=%v out=%q", changed, err, same)
 	}
 }
