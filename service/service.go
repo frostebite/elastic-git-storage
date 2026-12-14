@@ -877,10 +877,15 @@ func runScript(script string, env map[string]string) error {
 }
 
 func gitDir() (string, error) {
-	cmd := util.NewCmd("git", "rev-parse", "--git-dir")
+	// Resolve the common git directory, not the worktree-specific --git-dir.
+	// git-lfs stores LocalMediaDir and TempDir under <common-git-dir>/lfs, so
+	// linked worktrees must use the same shared object/tmp paths as the main
+	// checkout. Relative output is resolved against the current working dir by
+	// absPath (matching how git reports paths for the current checkout).
+	cmd := util.NewCmd("git", "rev-parse", "--git-common-dir")
 	out, err := cmd.Output()
 	if err != nil {
-		return "", fmt.Errorf("Failed to call git rev-parse --git-dir: %v %v", err, string(out))
+		return "", fmt.Errorf("Failed to call git rev-parse --git-common-dir: %v %v", err, string(out))
 	}
 	path := strings.TrimSpace(string(out))
 	return absPath(path)

@@ -73,12 +73,33 @@ func ResolveRepoRoot(path string) (string, error) {
 	return root, nil
 }
 
+// gitDir returns the repository's common git directory (shared by the main
+// checkout and all linked worktrees). git-lfs stores its local object and temp
+// data under <common-git-dir>/lfs, so resolving the worktree-specific
+// --absolute-git-dir here breaks linked worktrees. `git rev-parse
+// --git-common-dir` may return a relative path (for example `.git` in the main
+// checkout) or an absolute path (commonly from a linked worktree), so resolve
+// relative output against repoRoot before cleaning.
 func gitDir(repoRoot string) (string, error) {
-	out, err := gitOutputString(repoRoot, "rev-parse", "--absolute-git-dir")
+	out, err := gitOutputString(repoRoot, "rev-parse", "--git-common-dir")
 	if err != nil {
 		return "", err
 	}
-	return filepath.Clean(out), nil
+	return resolveGitDirPath(repoRoot, out), nil
+}
+
+func resolveGitDirPath(repoRoot, raw string) string {
+	path := strings.TrimSpace(raw)
+	if path == "" {
+		return ""
+	}
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(repoRoot, path)
+	}
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		path = resolved
+	}
+	return filepath.Clean(path)
 }
 
 func gitPath(repoRoot, rel string) (string, error) {

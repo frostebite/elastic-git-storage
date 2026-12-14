@@ -111,6 +111,19 @@ func (r *testRepo) git(args ...string) string {
 	return strings.TrimSpace(out.String())
 }
 
+func (r *testRepo) gitAt(dir string, args ...string) string {
+	r.t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	var out, errBuf bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		r.t.Fatalf("git %v in %s failed: %v\nstdout: %s\nstderr: %s", args, dir, err, out.String(), errBuf.String())
+	}
+	return strings.TrimSpace(out.String())
+}
+
 func (r *testRepo) gitErr(args ...string) (string, error) {
 	r.t.Helper()
 	cmd := exec.Command("git", args...)
@@ -193,6 +206,93 @@ func requireGitLfs(t *testing.T) {
 	t.Helper()
 	if _, err := exec.LookPath("git-lfs"); err != nil {
 		t.Skip("git-lfs not installed")
+	}
+}
+
+func TestResolveGitDirPathHandlesRelativeOutput(t *testing.T) {
+	base := t.TempDir()
+	gotMain := resolveGitDirPath(base, ".git")
+	wantMain := filepath.Join(base, ".git")
+	if gotMain != wantMain {
+		t.Fatalf("relative .git resolved to %q, want %q", gotMain, wantMain)
+	}
+	gotWorktree := resolveGitDirPath(base, filepath.Join("..", "main", ".git"))
+	wantWorktree := filepath.Join(base, "..", "main", ".git")
+	if gotWorktree != filepath.Clean(wantWorktree) {
+		t.Fatalf("relative common dir resolved to %q, want %q", gotWorktree, filepath.Clean(wantWorktree))
+	}
+}
+
+func TestLinkedWorktreeUsesCommonObjectStore(t *testing.T) {
+	r := newTestRepo(t)
+	r.addCommitAttributes()
+
+	content := []byte("LINKED-WORKTREE-ENVELOPE")
+	oid, envPtr := makePointer(pointer.FormatEnvelope, content)
+	r.addPointerToIndex("linked.bin", envPtr, nil)
+
+	wtDir := filepath.Join(t.TempDir(), "linked-worktree")
+	r.git("worktree", "add", "-q", "-b", "linked-wt", wtDir)
+
+	// Resolve the common git dir and the worktree-specific git dir from a
+	// real linked worktree. The regression is that object lookups must use
+	// the shared common dir, not the per-worktree gitdir.
+	commonDir, err := gitDir(wtDir)
+	if err != nil {
+		t.Fatalf("gitDir(linked worktree): %v", err)
+	}
+	mainCommonDir, err := gitDir(r.dir)
+	if err != nil {
+		t.Fatalf("gitDir(main checkout): %v", err)
+	}
+	wantCommon := resolveGitDirPath(r.dir, ".git")
+	if commonDir != wantCommon || mainCommonDir != wantCommon {
+		t.Fatalf("gitDir mismatch: linked=%q main=%q want=%q", commonDir, mainCommonDir, wantCommon)
+	}
+	worktreeGitDir := resolveGitDirPath(wtDir, r.gitAt(wtDir, "rev-parse", "--absolute-git-dir"))
+	if worktreeGitDir == commonDir {
+		t.Fatalf("linked worktree gitdir unexpectedly equals common dir: %q", worktreeGitDir)
+	}
+
+	// Store the object only under <common-git-dir>/lfs/objects; the
+	// worktree-specific gitdir has no lfs/objects entry.
+	writeStoreObject(t, filepath.Join(commonDir, "lfs", "objects"), oid, content)
+	if _, err := os.Stat(filepath.Join(worktreeGitDir, "lfs", "objects", oid[:2], oid[2:4], oid)); !os.IsNotExist(err) {
+		t.Fatalf("fixture unexpectedly has worktree-local object: %v", err)
+	}
+
+	hyd, err := Hydrate(HydrateOptions{RepoPath: wtDir})
+	if err != nil {
+		t.Fatalf("Hydrate from linked worktree: %v", err)
+	}
+	if hyd.Enumerated != 1 || hyd.ObjectsPresent != 1 || hyd.Materialized != 1 {
+		t.Fatalf("unexpected linked-worktree hydrate result: %+v", hyd)
+	}
+	got, err := os.ReadFile(filepath.Join(wtDir, "linked.bin"))
+	if err != nil || !bytes.Equal(got, content) {
+		t.Fatalf("linked worktree file not materialized: %v %q", err, got)
+	}
+
+	pushStore := filepath.Join(t.TempDir(), "pushstore")
+	if err := os.MkdirAll(pushStore, 0755); err != nil {
+		t.Fatal(err)
+	}
+	head := r.gitAt(wtDir, "rev-parse", "HEAD")
+	refLine := fmt.Sprintf("refs/heads/linked-wt %s refs/heads/linked-wt %s\n", head, strings.Repeat("0", 40))
+	pre, err := PrePush(PrePushOptions{
+		RepoPath: wtDir,
+		BaseDir:  pushStore,
+		Stdin:    strings.NewReader(refLine),
+	})
+	if err != nil {
+		t.Fatalf("PrePush from linked worktree: %v", err)
+	}
+	if pre.EnvelopeObjects != 1 || pre.Uploaded != 1 {
+		t.Fatalf("unexpected linked-worktree prepush result: %+v", pre)
+	}
+	stored, err := os.ReadFile(filepath.Join(pushStore, oid[:2], oid[2:4], oid))
+	if err != nil || !bytes.Equal(stored, content) {
+		t.Fatalf("linked worktree pre-push did not upload object: %v %q", err, stored)
 	}
 }
 
