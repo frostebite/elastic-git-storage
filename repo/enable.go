@@ -2,6 +2,7 @@ package repo
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -35,20 +36,37 @@ type EnableOptions struct {
 	Compression string
 	WriteAll    bool
 	WriteAllSet bool
+	DryRun      bool
+	NoConvert   bool
 }
 
-// EnableResult reports what Enable changed.
+// EnableResult reports what Enable changed (or, with DryRun, what it would
+// change).
 type EnableResult struct {
-	RepoRoot         string
-	BinaryPath       string
-	FilterConfigured bool
-	HookInstalled    bool
-	HookBackup       string
-	Converted        int
-	AlreadyEnvelope  int
-	Skipped          int
-	Commit           string
-	Files            []string
+	RepoRoot         string   `json:"repoRoot"`
+	BinaryPath       string   `json:"binaryPath"`
+	FilterConfigured bool     `json:"filterConfigured"`
+	HookInstalled    bool     `json:"hookInstalled"`
+	HookBackup       string   `json:"hookBackup,omitempty"`
+	Converted        int      `json:"converted"`
+	AlreadyEnvelope  int      `json:"alreadyEnvelope"`
+	Skipped          int      `json:"skipped"`
+	Commit           string   `json:"commit,omitempty"`
+	Files            []string `json:"files,omitempty"`
+	DryRun           bool     `json:"dryRun,omitempty"`
+	NoConvert        bool     `json:"noConvert,omitempty"`
+	ConfigChanged    bool     `json:"configChanged"`
+	HookChanged      bool     `json:"hookChanged"`
+	Changed          bool     `json:"changed"`
+}
+
+// JSON marshals the enable result for --json.
+func (r EnableResult) JSON() (string, error) {
+	b, err := json.MarshalIndent(r, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
 }
 
 // Enable configures a repository (main repo or submodule) for platform-native
@@ -61,6 +79,8 @@ func Enable(opts EnableOptions) (EnableResult, error) {
 		return res, err
 	}
 	res.RepoRoot = repoRoot
+	res.DryRun = opts.DryRun
+	res.NoConvert = opts.NoConvert
 
 	binaryPath := strings.TrimSpace(opts.BinaryPath)
 	if binaryPath == "" {
@@ -103,9 +123,6 @@ func Enable(opts EnableOptions) (EnableResult, error) {
 	if err != nil {
 		return res, err
 	}
-	rollbackConfig := func() {
-		_ = restoreLocalConfig(repoRoot, configSnap)
-	}
 
 	hooksPath, err := hooksDir(repoRoot)
 	if err != nil {
@@ -116,48 +133,42 @@ func Enable(opts EnableOptions) (EnableResult, error) {
 	if err != nil {
 		return res, err
 	}
-	backupCreated := ""
-	rollbackHook := func() {
-		_ = restoreHook(hookPath, hookSnap)
-		if backupCreated != "" {
-			_ = os.Remove(backupCreated)
+
+	// Decide how the existing pre-push hook will be preserved before writing
+	// config, so dry-run can report the same plan without touching files.
+	backupPath := ""
+	renameExistingHook := false
+	existingHookHasMarker := hookSnap.exists && bytes.Contains(hookSnap.content, []byte(HookMarker))
+	if hookSnap.exists && !existingHookHasMarker {
+		backupPath, err = nextHookBackupPath(hookPath)
+		if err != nil {
+			return res, err
+		}
+		renameExistingHook = true
+	} else if existingHookHasMarker {
+		candidate := configGetValue(repoRoot, BackupConfigKey, true)
+		if candidate != "" {
+			if _, err := os.Stat(candidate); err == nil {
+				backupPath = candidate
+			}
 		}
 	}
 
-	rollbackAll := func() {
-		rollbackHook()
-		rollbackConfig()
+	// Build the desired local git configuration in the same order the
+	// original enable implementation wrote it.
+	type configEntry struct {
+		key   string
+		value string
 	}
-
-	// Configure git filter driver.
 	q := shellQuote(binaryPath)
-	if err := configSetLocal(repoRoot, "filter.lfs.process", q+" filter-process"); err != nil {
-		rollbackConfig()
-		return res, err
+	desired := []configEntry{
+		{"filter.lfs.process", q + " filter-process"},
+		{"filter.lfs.clean", q + " filter-clean -- %f"},
+		{"filter.lfs.smudge", q + " filter-smudge -- %f"},
+		{"filter.lfs.required", "true"},
+		{MarkerConfigKey, MarkerConfigValue},
+		{BinaryConfigKey, binaryPath},
 	}
-	if err := configSetLocal(repoRoot, "filter.lfs.clean", q+" filter-clean -- %f"); err != nil {
-		rollbackAll()
-		return res, err
-	}
-	if err := configSetLocal(repoRoot, "filter.lfs.smudge", q+" filter-smudge -- %f"); err != nil {
-		rollbackAll()
-		return res, err
-	}
-	if err := configSetLocal(repoRoot, "filter.lfs.required", "true"); err != nil {
-		rollbackAll()
-		return res, err
-	}
-	res.FilterConfigured = true
-
-	if err := configSetLocal(repoRoot, MarkerConfigKey, MarkerConfigValue); err != nil {
-		rollbackAll()
-		return res, err
-	}
-	if err := configSetLocal(repoRoot, BinaryConfigKey, binaryPath); err != nil {
-		rollbackAll()
-		return res, err
-	}
-
 	// Optional transfer agent configuration. Preserve existing transfer
 	// settings when the caller did not provide a store directory.
 	if strings.TrimSpace(opts.BaseDir) != "" {
@@ -170,51 +181,90 @@ func Enable(opts EnableOptions) (EnableResult, error) {
 		if strings.TrimSpace(opts.PushDir) != "" {
 			args += " -p " + quoteGitLfsArg(strings.TrimSpace(opts.PushDir))
 		}
-		if err := configSetLocal(repoRoot, "lfs.standalonetransferagent", "elastic-git-storage"); err != nil {
-			rollbackAll()
-			return res, err
-		}
-		if err := configSetLocal(repoRoot, "lfs.customtransfer.elastic-git-storage.path", binaryPath); err != nil {
-			rollbackAll()
-			return res, err
-		}
-		if err := configSetLocal(repoRoot, "lfs.customtransfer.elastic-git-storage.args", args); err != nil {
-			rollbackAll()
-			return res, err
-		}
-		if err := configSetLocal(repoRoot, "lfs.repositoryformatversion", "0"); err != nil {
-			rollbackAll()
-			return res, err
-		}
-		if err := configSetLocal(repoRoot, "lfs.allowincompletepush", "false"); err != nil {
-			rollbackAll()
-			return res, err
-		}
-		if err := configSetLocal(repoRoot, "lfs.url", "invalid://localhost:0"); err != nil {
-			rollbackAll()
-			return res, err
-		}
-		if err := configSetLocal(repoRoot, "lfs.endpoint", "invalid://localhost:0"); err != nil {
-			rollbackAll()
-			return res, err
-		}
+		desired = append(desired,
+			configEntry{"lfs.standalonetransferagent", "elastic-git-storage"},
+			configEntry{"lfs.customtransfer.elastic-git-storage.path", binaryPath},
+			configEntry{"lfs.customtransfer.elastic-git-storage.args", args},
+			configEntry{"lfs.repositoryformatversion", "0"},
+			configEntry{"lfs.allowincompletepush", "false"},
+			configEntry{"lfs.url", "invalid://localhost:0"},
+			configEntry{"lfs.endpoint", "invalid://localhost:0"},
+		)
 		if opts.WriteAll || opts.WriteAllSet {
-			if err := configSetLocal(repoRoot, "lfs.folderstore.writeall", strconv.FormatBool(opts.WriteAll)); err != nil {
-				rollbackAll()
+			desired = append(desired, configEntry{"lfs.folderstore.writeall", strconv.FormatBool(opts.WriteAll)})
+		}
+	}
+
+	configChanged := false
+	for _, e := range desired {
+		cur, ok, err := configGet(repoRoot, e.key, true)
+		if err != nil {
+			return res, err
+		}
+		if !ok || cur != e.value {
+			configChanged = true
+		}
+	}
+	if cur, ok, err := configGet(repoRoot, BackupConfigKey, true); err != nil {
+		return res, err
+	} else if backupPath != "" {
+		if !ok || cur != backupPath {
+			configChanged = true
+		}
+	} else if ok {
+		configChanged = true
+	}
+
+	hookContent := renderPrePushHook(binaryPath, backupPath)
+	hookChanged := renameExistingHook || !hookSnap.exists || string(hookSnap.content) != hookContent
+
+	res.FilterConfigured = true
+	res.HookInstalled = true
+	res.HookBackup = backupPath
+	res.ConfigChanged = configChanged
+	res.HookChanged = hookChanged
+
+	// Dry-run reports the plan and performs no writes or commits.
+	if opts.DryRun {
+		if !opts.NoConvert {
+			plan, err := PlanIndexConversion(repoRoot)
+			if err != nil {
 				return res, err
 			}
+			res.Converted = plan.Converted
+			res.AlreadyEnvelope = plan.AlreadyEnvelope
+			res.Skipped = plan.Skipped
+			res.Files = plan.Files
+		}
+		res.Changed = configChanged || hookChanged || res.Converted > 0
+		return res, nil
+	}
+
+	backupCreated := ""
+	rollbackConfig := func() {
+		_ = restoreLocalConfig(repoRoot, configSnap)
+	}
+	rollbackHook := func() {
+		_ = restoreHook(hookPath, hookSnap)
+		if backupCreated != "" {
+			_ = os.Remove(backupCreated)
+		}
+	}
+	rollbackAll := func() {
+		rollbackHook()
+		rollbackConfig()
+	}
+
+	// Configure git filter driver and marker.
+	for _, e := range desired {
+		if err := configSetLocal(repoRoot, e.key, e.value); err != nil {
+			rollbackAll()
+			return res, err
 		}
 	}
 
 	// Install/refresh the chained pre-push hook.
-	backupPath := ""
-	existingHookHasMarker := hookSnap.exists && bytes.Contains(hookSnap.content, []byte(HookMarker))
-	if hookSnap.exists && !existingHookHasMarker {
-		backupPath, err = nextHookBackupPath(hookPath)
-		if err != nil {
-			rollbackAll()
-			return res, err
-		}
+	if renameExistingHook {
 		if err := os.Rename(hookPath, backupPath); err != nil {
 			rollbackAll()
 			return res, fmt.Errorf("move existing pre-push hook to %q: %w", backupPath, err)
@@ -224,13 +274,6 @@ func Enable(opts EnableOptions) (EnableResult, error) {
 			// Preserve original error context but continue: hooks on some
 			// filesystems do not support chmod.
 			_ = err
-		}
-	} else if existingHookHasMarker {
-		candidate := configGetValue(repoRoot, BackupConfigKey, true)
-		if candidate != "" {
-			if _, err := os.Stat(candidate); err == nil {
-				backupPath = candidate
-			}
 		}
 	}
 	if backupPath != "" {
@@ -242,32 +285,35 @@ func Enable(opts EnableOptions) (EnableResult, error) {
 		_ = configUnsetLocal(repoRoot, BackupConfigKey)
 	}
 
-	if err := os.MkdirAll(hooksPath, 0755); err != nil {
-		rollbackAll()
-		return res, err
+	if hookChanged {
+		if err := os.MkdirAll(hooksPath, 0755); err != nil {
+			rollbackAll()
+			return res, err
+		}
+		if err := os.WriteFile(hookPath, []byte(hookContent), 0755); err != nil {
+			rollbackAll()
+			return res, fmt.Errorf("write pre-push hook: %w", err)
+		}
+		if err := os.Chmod(hookPath, 0755); err != nil {
+			_ = err
+		}
 	}
-	hookContent := renderPrePushHook(binaryPath, backupPath)
-	if err := os.WriteFile(hookPath, []byte(hookContent), 0755); err != nil {
-		rollbackAll()
-		return res, fmt.Errorf("write pre-push hook: %w", err)
-	}
-	if err := os.Chmod(hookPath, 0755); err != nil {
-		_ = err
-	}
-	res.HookInstalled = true
-	res.HookBackup = backupPath
 
-	// Convert existing tracked pointer blobs in the index.
-	conv, err := ConvertIndexPointers(repoRoot)
-	if err != nil {
-		rollbackAll()
-		return res, err
+	// Convert existing tracked pointer blobs in the index unless the caller
+	// explicitly requested configuration-only mode.
+	if !opts.NoConvert {
+		conv, err := ConvertIndexPointers(repoRoot)
+		if err != nil {
+			rollbackAll()
+			return res, err
+		}
+		res.Converted = conv.Converted
+		res.AlreadyEnvelope = conv.AlreadyEnvelope
+		res.Skipped = conv.Skipped
+		res.Commit = conv.Commit
+		res.Files = conv.Files
 	}
-	res.Converted = conv.Converted
-	res.AlreadyEnvelope = conv.AlreadyEnvelope
-	res.Skipped = conv.Skipped
-	res.Commit = conv.Commit
-	res.Files = conv.Files
+	res.Changed = configChanged || hookChanged || res.Converted > 0
 	return res, nil
 }
 
@@ -291,18 +337,22 @@ type ConvertResult struct {
 	Files           []string
 }
 
-// ConvertIndexPointers rewrites standard LFS pointer blobs tracked in the
-// index to platform envelopes and commits the converted index entries as one
-// commit. The working tree is not touched. It is idempotent: if no standard
-// pointer blobs are present, no commit is created.
-func ConvertIndexPointers(repoRoot string) (ConvertResult, error) {
+type pointerConversion struct {
+	file    TrackedLfsFile
+	newOid  string
+	newData []byte
+}
+
+// scanPointerConversions classifies tracked LFS index blobs and prepares the
+// list of standard pointer blobs that would be converted to envelopes.
+func scanPointerConversions(repoRoot string) (ConvertResult, []pointerConversion, error) {
 	var res ConvertResult
 	files, err := ListTrackedLfsFiles(repoRoot)
 	if err != nil {
-		return res, err
+		return res, nil, err
 	}
 	if len(files) == 0 {
-		return res, nil
+		return res, nil, nil
 	}
 
 	// Batch-check and read candidate blobs.
@@ -316,7 +366,7 @@ func ConvertIndexPointers(repoRoot string) (ConvertResult, error) {
 	}
 	info, err := BatchCheckObjects(repoRoot, oids)
 	if err != nil {
-		return res, err
+		return res, nil, err
 	}
 	var smallOids []string
 	for _, oid := range oids {
@@ -328,15 +378,10 @@ func ConvertIndexPointers(repoRoot string) (ConvertResult, error) {
 	}
 	blobs, err := BatchReadBlobs(repoRoot, smallOids)
 	if err != nil {
-		return res, err
+		return res, nil, err
 	}
 
-	type conversion struct {
-		file    TrackedLfsFile
-		newOid  string
-		newData []byte
-	}
-	var conversions []conversion
+	var conversions []pointerConversion
 	for _, f := range files {
 		data, ok := blobs[f.IndexOid]
 		if !ok {
@@ -354,32 +399,60 @@ func ConvertIndexPointers(repoRoot string) (ConvertResult, error) {
 		case pointer.FormatStandard:
 			newData, changed, err := pointer.ToEnvelope(data)
 			if err != nil || !changed {
-				return res, fmt.Errorf("convert pointer for %q: %w", f.Path, err)
+				return res, nil, fmt.Errorf("convert pointer for %q: %w", f.Path, err)
 			}
-			conversions = append(conversions, conversion{file: f, newData: newData})
+			conversions = append(conversions, pointerConversion{file: f, newData: newData})
 		default:
 			res.Skipped++
 		}
 	}
 	if len(conversions) == 0 {
-		return res, nil
+		return res, nil, nil
 	}
 
 	// Safety: conversion commits the entire index, so refuse if anything else
 	// is already staged or there are unresolved entries.
 	staged, errBuf, err := gitOutput(repoRoot, nil, "diff", "--cached", "--name-only", "-z")
 	if err != nil {
-		return res, fmt.Errorf("check staged changes: %w: %s", err, strings.TrimSpace(string(errBuf)))
+		return res, nil, fmt.Errorf("check staged changes: %w: %s", err, strings.TrimSpace(string(errBuf)))
 	}
 	if len(staged) > 0 {
-		return res, fmt.Errorf("refusing to convert LFS pointers: the index already has staged changes; commit or unstage them first")
+		return res, nil, fmt.Errorf("refusing to convert LFS pointers: the index already has staged changes; commit or unstage them first")
 	}
 	unmerged, errBuf, err := gitOutput(repoRoot, nil, "ls-files", "-u", "-z")
 	if err != nil {
-		return res, fmt.Errorf("check unmerged entries: %w: %s", err, strings.TrimSpace(string(errBuf)))
+		return res, nil, fmt.Errorf("check unmerged entries: %w: %s", err, strings.TrimSpace(string(errBuf)))
 	}
 	if len(unmerged) > 0 {
-		return res, fmt.Errorf("refusing to convert LFS pointers: index has unmerged entries")
+		return res, nil, fmt.Errorf("refusing to convert LFS pointers: index has unmerged entries")
+	}
+
+	for _, c := range conversions {
+		res.Files = append(res.Files, c.file.Path)
+	}
+	res.Converted = len(conversions)
+	return res, conversions, nil
+}
+
+// PlanIndexConversion reports what ConvertIndexPointers would do without
+// modifying the index or creating a commit.
+func PlanIndexConversion(repoRoot string) (ConvertResult, error) {
+	res, _, err := scanPointerConversions(repoRoot)
+	return res, err
+}
+
+// ConvertIndexPointers rewrites standard LFS pointer blobs tracked in the
+// index to platform envelopes and commits the converted index entries as one
+// commit. The working tree is not touched. It is idempotent: if no standard
+// pointer blobs are present, no commit is created.
+func ConvertIndexPointers(repoRoot string) (ConvertResult, error) {
+	res, conversions, err := scanPointerConversions(repoRoot)
+	if err != nil {
+		return res, err
+	}
+	if len(conversions) == 0 {
+		res.Converted = 0
+		return res, nil
 	}
 
 	// Hash converted blobs into the object database.
@@ -398,7 +471,6 @@ func ConvertIndexPointers(repoRoot string) (ConvertResult, error) {
 	for _, c := range conversions {
 		fmt.Fprintf(&updateBuf, "%s %s\t%s\x00", c.file.Mode, c.newOid, c.file.Path)
 		fmt.Fprintf(&restoreBuf, "%s %s\t%s\x00", c.file.Mode, c.file.IndexOid, c.file.Path)
-		res.Files = append(res.Files, c.file.Path)
 	}
 	if err := updateIndexInfo(repoRoot, updateBuf.Bytes()); err != nil {
 		_ = updateIndexInfo(repoRoot, restoreBuf.Bytes())
@@ -415,7 +487,6 @@ func ConvertIndexPointers(repoRoot string) (ConvertResult, error) {
 		return res, err
 	}
 	res.Commit = commit
-	res.Converted = len(conversions)
 	return res, nil
 }
 

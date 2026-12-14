@@ -213,6 +213,40 @@ namespace Frostebite.ElasticGitStorage.Editor
         }
 
         /// <summary>
+        /// Runs <c>elastic-git-storage enable --workspace --repo ...</c> to
+        /// apply the filter driver, envelope-aware pre-push hook, and index
+        /// conversion to the main repository and every initialized submodule
+        /// recursively. Uninitialized submodules are skipped by the tool.
+        /// </summary>
+        public static (int exitCode, string stdout, string stderr) EnablePlatformPointersWorkspace(
+            string binaryPath,
+            string repoPath,
+            string basedir,
+            string pushdir,
+            string compression,
+            bool writeAll)
+        {
+            if (string.IsNullOrEmpty(binaryPath) || !File.Exists(binaryPath))
+                return (-1, null, "elastic-git-storage binary not found");
+
+            string targetRepo = string.IsNullOrEmpty(repoPath) ? ProjectRoot : repoPath;
+            var args = new StringBuilder();
+            args.Append("enable --workspace --repo ").Append(QuoteArgument(targetRepo));
+            if (!string.IsNullOrEmpty(basedir))
+            {
+                args.Append(" --basedir ").Append(QuoteArgument(basedir));
+                if (!string.IsNullOrEmpty(pushdir))
+                    args.Append(" --pushdir ").Append(QuoteArgument(pushdir));
+                if (!string.IsNullOrEmpty(compression) && compression != "none")
+                    args.Append(" --compression ").Append(QuoteArgument(compression));
+            }
+            if (writeAll)
+                args.Append(" --writeall");
+
+            return RunProcess(binaryPath, args.ToString(), targetRepo, 300000);
+        }
+
+        /// <summary>
         /// Runs <c>elastic-git-storage validate --repo ... --json</c> and
         /// parses the JSON status report. Returns null and sets
         /// <paramref name="error"/> on failure.

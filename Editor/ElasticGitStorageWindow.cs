@@ -332,10 +332,13 @@ namespace Frostebite.ElasticGitStorage.Editor
 
             using (new EditorGUI.DisabledScope(_isBusy))
             {
-                if (GUILayout.Button("Enable", GUILayout.Width(120)))
+                if (GUILayout.Button("Enable Repo", GUILayout.Width(110)))
                     EnablePointerEnvelope();
 
-                if (GUILayout.Button("Validate Setup", GUILayout.Width(140)))
+                if (GUILayout.Button("Enable Workspace", GUILayout.Width(140)))
+                    EnablePointerEnvelopeWorkspace();
+
+                if (GUILayout.Button("Validate Setup", GUILayout.Width(130)))
                     RunPointerValidation();
             }
 
@@ -636,6 +639,62 @@ namespace Frostebite.ElasticGitStorage.Editor
             }
 
             _pointerActionStatus = "Enabled successfully.\n" +
+                (string.IsNullOrEmpty(stdout) ? "" : stdout.Trim());
+            RefreshConfigDisplay();
+            RunPointerValidation();
+        }
+
+        void EnablePointerEnvelopeWorkspace()
+        {
+            string repoRoot = GitConfigHelper.GetRepoRoot();
+            if (string.IsNullOrEmpty(repoRoot))
+            {
+                _pointerActionStatus = "Error: cannot determine repository root.";
+                return;
+            }
+
+            string binFolder = GetPackageBinPath();
+            string binaryPath = GitConfigHelper.FindBinary(binFolder);
+            if (string.IsNullOrEmpty(binaryPath))
+            {
+                _pointerActionStatus = "Error: elastic-git-storage binary not found. Install it first.";
+                return;
+            }
+
+            if (!EditorUtility.DisplayDialog(
+                    "Enable Platform Pointer Envelope (Workspace)",
+                    "Enable platform pointer envelopes across the workspace:\n" + repoRoot +
+                    "\n\nThis applies to the main repository and every initialized " +
+                    "submodule recursively: configures the git filter driver, installs " +
+                    "the chained envelope-aware pre-push hook, and converts tracked LFS " +
+                    "pointer blobs in each repository's index to platform-lfs-pointer v1 " +
+                    "envelopes in one commit per repository. Uninitialized submodules are " +
+                    "skipped. Working trees are not modified.",
+                    "Enable Workspace",
+                    "Cancel"))
+            {
+                return;
+            }
+
+            string compression = k_CompressionOptions[_compressionIndex];
+            var (exitCode, stdout, stderr) = GitConfigHelper.EnablePlatformPointersWorkspace(
+                binaryPath,
+                repoRoot,
+                _storagePath,
+                _pushPath,
+                compression,
+                _writeAll);
+
+            if (exitCode != 0)
+            {
+                string detail = !string.IsNullOrEmpty(stderr) ? stderr.Trim() : stdout?.Trim();
+                _pointerActionStatus = "Error: workspace enable failed" +
+                    (string.IsNullOrEmpty(detail) ? "" : ("\n" + detail));
+                Debug.LogError(_pointerActionStatus);
+                return;
+            }
+
+            _pointerActionStatus = "Workspace enabled successfully.\n" +
                 (string.IsNullOrEmpty(stdout) ? "" : stdout.Trim());
             RefreshConfigDisplay();
             RunPointerValidation();
