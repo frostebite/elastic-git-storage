@@ -17,10 +17,14 @@ func enableCmd() *cobra.Command {
 		compression string
 		writeAll    bool
 		binaryPath  string
+		workspace   bool
+		dryRun      bool
+		jsonOutput  bool
+		noConvert   bool
 	)
 	cmd := &cobra.Command{
 		Use:   "enable",
-		Short: "Enable platform pointer envelopes in a repository or submodule",
+		Short: "Enable platform pointer envelopes in a repository, submodule, or workspace",
 		Long: `Configures the git filter driver (filter.lfs.process/clean/smudge),
 installs the envelope-aware pre-push hook (chaining any existing hook), and
 atomically converts existing tracked LFS pointer blobs in the index to
@@ -28,7 +32,10 @@ platform-lfs-pointer v1 envelopes in one commit without touching the working
 tree.
 
 Run from a repository root or pass --repo <path>. The same command works for
-the main repository and for any submodule checkout.`,
+the main repository and for any submodule checkout. Pass --workspace to apply
+to the main repository and every initialized submodule recursively; pass
+--dry-run to inspect the per-repo plan without writing, --no-convert to
+configure the filter and hook only, and --json for machine-readable output.`,
 		Args: cobra.NoArgs,
 		Run: func(cmd *cobra.Command, args []string) {
 			opts := repo.EnableOptions{
@@ -39,37 +46,116 @@ the main repository and for any submodule checkout.`,
 				Compression: compression,
 				WriteAll:    writeAll,
 				WriteAllSet: cmd.Flags().Changed("writeall"),
+				DryRun:      dryRun,
+				NoConvert:   noConvert,
+			}
+			if workspace {
+				wres, err := repo.WorkspaceEnable(opts)
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "elastic-git-storage enable --workspace: %v\n", err)
+					os.Exit(1)
+				}
+				if jsonOutput {
+					out, err := wres.JSON()
+					if err != nil {
+						fmt.Fprintf(os.Stderr, "elastic-git-storage enable --workspace: %v\n", err)
+						os.Exit(1)
+					}
+					fmt.Println(out)
+				} else {
+					printWorkspaceEnableResult(wres)
+				}
+				if wres.Summary.Failed > 0 {
+					os.Exit(1)
+				}
+				return
 			}
 			res, err := repo.Enable(opts)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "elastic-git-storage enable: %v\n", err)
 				os.Exit(1)
 			}
-			fmt.Printf("repo: %s\n", res.RepoRoot)
-			fmt.Printf("binary: %s\n", res.BinaryPath)
-			fmt.Printf("filter configured: %v\n", res.FilterConfigured)
-			fmt.Printf("pre-push hook installed: %v\n", res.HookInstalled)
-			if res.HookBackup != "" {
-				fmt.Printf("previous hook preserved at: %s\n", res.HookBackup)
-			}
-			if res.Converted > 0 {
-				fmt.Printf("converted %d tracked pointer blob(s) in commit %s\n", res.Converted, res.Commit)
-				for _, f := range res.Files {
-					fmt.Printf("  %s\n", f)
+			if jsonOutput {
+				out, err := res.JSON()
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "elastic-git-storage enable: %v\n", err)
+					os.Exit(1)
 				}
-			} else {
-				fmt.Printf("no standard pointer blobs to convert (envelopes already present: %d, skipped: %d)\n",
-					res.AlreadyEnvelope, res.Skipped)
+				fmt.Println(out)
+				return
 			}
+			printEnableResult(res)
 		},
 	}
-	cmd.Flags().StringVar(&repoPath, "repo", ".", "Repository or submodule path")
+	cmd.Flags().StringVar(&repoPath, "repo", ".", "Repository, submodule, or workspace path")
 	cmd.Flags().StringVarP(&base, "basedir", "d", "", "Platform object store directory (also configures the transfer agent)")
 	cmd.Flags().StringVarP(&push, "pushdir", "p", "", "Optional separate push store directory")
 	cmd.Flags().StringVar(&compression, "compression", "none", "Store compression: none, zip, or lz4")
 	cmd.Flags().BoolVar(&writeAll, "writeall", false, "Write uploads to all configured push destinations")
 	cmd.Flags().StringVar(&binaryPath, "binary", "", "Path to elastic-git-storage binary to embed in filter/hook (defaults to current executable)")
+	cmd.Flags().BoolVar(&workspace, "workspace", false, "Enable the main repository and every initialized submodule recursively")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Report the plan without writing configuration, hooks, or commits")
+	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Emit machine-readable JSON")
+	cmd.Flags().BoolVar(&noConvert, "no-convert", false, "Configure filter and hook without converting tracked pointer blobs")
 	return cmd
+}
+
+func printEnableResult(res repo.EnableResult) {
+	prefix := ""
+	if res.DryRun {
+		prefix = "dry-run: "
+	}
+	fmt.Printf("%srepo: %s\n", prefix, res.RepoRoot)
+	fmt.Printf("%sbinary: %s\n", prefix, res.BinaryPath)
+	fmt.Printf("%sfilter configured: %v (changed: %v)\n", prefix, res.FilterConfigured, res.ConfigChanged)
+	fmt.Printf("%spre-push hook installed: %v (changed: %v)\n", prefix, res.HookInstalled, res.HookChanged)
+	if res.HookBackup != "" {
+		fmt.Printf("%sprevious hook preserved at: %s\n", prefix, res.HookBackup)
+	}
+	switch {
+	case res.NoConvert:
+		fmt.Printf("%sconversion skipped (--no-convert)\n", prefix)
+	case res.DryRun && res.Converted > 0:
+		fmt.Printf("%swould convert %d tracked pointer blob(s) (envelopes already present: %d, skipped: %d)\n",
+			prefix, res.Converted, res.AlreadyEnvelope, res.Skipped)
+		for _, f := range res.Files {
+			fmt.Printf("%s  %s\n", prefix, f)
+		}
+	case res.Converted > 0:
+		fmt.Printf("%sconverted %d tracked pointer blob(s) in commit %s\n", prefix, res.Converted, res.Commit)
+		for _, f := range res.Files {
+			fmt.Printf("%s  %s\n", prefix, f)
+		}
+	default:
+		fmt.Printf("%sno standard pointer blobs to convert (envelopes already present: %d, skipped: %d)\n",
+			prefix, res.AlreadyEnvelope, res.Skipped)
+	}
+}
+
+func printWorkspaceEnableResult(wres repo.WorkspaceEnableResult) {
+	prefix := ""
+	if wres.DryRun {
+		prefix = "dry-run: "
+	}
+	fmt.Printf("%sworkspace: %s\n", prefix, wres.RepoRoot)
+	for _, r := range wres.Repos {
+		line := fmt.Sprintf("%s[%s] %s", prefix, strings.ToUpper(r.State), r.Path)
+		if r.Result != nil {
+			line += fmt.Sprintf(" (converted=%d already=%d skipped=%d configChanged=%v hookChanged=%v)",
+				r.Result.Converted, r.Result.AlreadyEnvelope, r.Result.Skipped,
+				r.Result.ConfigChanged, r.Result.HookChanged)
+		}
+		if r.Reason != "" {
+			line += " - " + r.Reason
+		}
+		if r.Error != "" {
+			line += " - " + r.Error
+		}
+		fmt.Println(line)
+	}
+	fmt.Printf("%ssummary: total=%d enabled=%d planned=%d unchanged=%d skipped=%d failed=%d\n",
+		prefix, wres.Summary.Total, wres.Summary.Enabled, wres.Summary.Planned,
+		wres.Summary.Unchanged, wres.Summary.Skipped, wres.Summary.Failed)
 }
 
 func validateCmd() *cobra.Command {

@@ -100,8 +100,10 @@ Options:
 
 Subcommands:
   enable [--repo <path>] [--basedir <dir>] [--pushdir <dir>] [--compression none|zip|lz4] [--writeall]
+         [--workspace] [--dry-run] [--json] [--no-convert]
        Configure platform pointer envelopes, install the pre-push hook, and
-       convert tracked LFS pointer blobs in the index in one commit.
+       convert tracked LFS pointer blobs in the index in one commit. --workspace
+       walks the main repository and every initialized submodule recursively.
   hydrate [--repo <path>] [--basedir <dir>] [--pushdir <dir>] [--dry-run]
   validate [--repo <path>] [--json]    (alias: status)
   pre-push [--repo <path>]             (git pre-push hook entry point)

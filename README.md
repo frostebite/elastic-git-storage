@@ -39,7 +39,7 @@ The window has these sections:
 - **Status** — Shows whether the binary is installed, its version, and your platform
 - **Install / Update Binary** — Click **Check Latest** then **Download & Install** to fetch the correct binary for your OS directly from GitHub Releases
 - **Git Configuration** — View current config, set your storage path, choose compression, and toggle advanced options. Click **Apply Configuration** to write all git config entries automatically
-- **Platform Pointer Envelope** — Click **Enable** to run the one-command per-repo setup (filter driver, chained pre-push hook, and index-only conversion commit), or **Validate Setup** to call `elastic-git-storage validate --json` and see the results
+- **Platform Pointer Envelope** — Click **Enable Repo** for one repository/submodule, or **Enable Workspace** to run `enable --workspace` across the main repository and every initialized submodule recursively (filter driver, chained pre-push hook, and index-only conversion commit per repository). **Validate Setup** calls `elastic-git-storage validate --json` and shows the results
 - **Validation** — Click **Validate** to check that your binary, paths, and git config are all correct
 
 ### Quick Setup (3 clicks)
@@ -77,11 +77,29 @@ unchanged.
 ### Enable in one command
 
 Run from a repository root (or pass `--repo`). The same command works for the
-main repository and for any submodule checkout:
+main repository and for any submodule checkout. To adopt the whole workspace in
+one command — the main repository plus every initialized submodule recursively,
+skipping uninitialized/empty gitlinks — use `--workspace`:
 
 ```bash
 elastic-git-storage enable --repo <repo-or-submodule-path>
+elastic-git-storage enable --workspace --repo <workspace-root>
 ```
+
+`--workspace` reports a per-repository plan/result (workspace, enabled, planned,
+unchanged, skipped, failed) and exits 1 if any repository fails. Combine it with
+`--dry-run` to inspect the plan without writing configuration, hooks, or commits
+and `--json` for machine-readable output:
+
+```bash
+elastic-git-storage enable --workspace --dry-run
+elastic-git-storage enable --workspace --json
+```
+
+`--no-convert` configures the filter driver and pre-push hook only, without
+creating a conversion commit. Use it for bootstrap/checkout automation where
+tracked pointers should be converted by an explicit rollout rather than on every
+checkout.
 
 If the platform transfer agent is not configured yet, include the store
 directory in the same command:
@@ -153,11 +171,17 @@ window's **Platform Pointer Envelope** section.
 
 ### Follow-up wiring for CI
 
-The tool-side capability is self-contained. CI automation that wants to adopt
-envelopes must call `elastic-git-storage enable --repo <checkout>` (or run
-`hydrate` after checkout) on each repo/submodule; see the follow-up anchors in
-the repository handoff/finding rather than duplicating git filter setup in
-workflow YAML.
+The tool-side capability is self-contained. CI and workspace bootstrap
+automation should capability-check the installed binary (`--help` contains
+`filter-process`/`hydrate`) and fall back to the legacy `git lfs` filter when an
+older binary is present. When the capable binary is available, call
+`elastic-git-storage enable --workspace --repo <checkout> --no-convert` (or
+`enable --repo <checkout> --no-convert` per checkout) to write the envelope
+filter driver and chained pre-push hook without creating a conversion commit.
+Run `hydrate` after checkout; explicit conversion rollout uses
+`enable --workspace` (optionally `--dry-run` first) on clean checkouts. See the
+follow-up anchors in the repository handoff/finding rather than duplicating git
+filter setup in workflow YAML.
 
 ---
 
@@ -287,6 +311,7 @@ Notes:
 
 Subcommands:
   enable [--repo <path>] [--basedir <dir>] [--pushdir <dir>] [--compression none|zip|lz4] [--writeall]
+         [--workspace] [--dry-run] [--json] [--no-convert]
   hydrate [--repo <path>] [--basedir <dir>] [--pushdir <dir>] [--dry-run]
   validate [--repo <path>] [--json]    (alias: status)
   pre-push [--repo <path>]             (git pre-push hook entry point)
