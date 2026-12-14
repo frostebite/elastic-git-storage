@@ -32,6 +32,8 @@ namespace Frostebite.ElasticGitStorage.Editor
         const string k_CfgPullMain = "lfs.folderstore.pullmain";
         const string k_CfgPushMain = "lfs.folderstore.pushmain";
         const string k_CfgWriteAll = "lfs.folderstore.writeall";
+        const string k_CfgFilterProcess = "filter.lfs.process";
+        const string k_CfgPointerFormat = "elasticgitstorage.pointerformat";
 
         // -----------------------------------------------------------------
         // Serialised state (survives domain reloads)
@@ -66,6 +68,13 @@ namespace Frostebite.ElasticGitStorage.Editor
         string _cfgPullMainValue;
         string _cfgPushMainValue;
         string _cfgWriteAllValue;
+        string _cfgFilterProcessValue;
+        string _cfgPointerFormatValue;
+
+        // Platform pointer envelope section
+        string _pointerStatusSummary;
+        string _pointerActionStatus;
+        string[] _pointerValidationResults;
 
         // Section 4 — Validation results
         string[] _validationResults;
@@ -130,6 +139,8 @@ namespace Frostebite.ElasticGitStorage.Editor
             DrawInstallSection();
             GUILayout.Space(12);
             DrawConfigSection();
+            GUILayout.Space(12);
+            DrawPointerEnvelopeSection();
             GUILayout.Space(12);
             DrawValidationSection();
 
@@ -239,6 +250,8 @@ namespace Frostebite.ElasticGitStorage.Editor
             DrawSelectableConfigRow(k_CfgPullMain, _cfgPullMainValue);
             DrawSelectableConfigRow(k_CfgPushMain, _cfgPushMainValue);
             DrawSelectableConfigRow(k_CfgWriteAll, _cfgWriteAllValue);
+            DrawSelectableConfigRow(k_CfgFilterProcess, _cfgFilterProcessValue);
+            DrawSelectableConfigRow(k_CfgPointerFormat, _cfgPointerFormatValue);
 
             EditorGUI.indentLevel--;
 
@@ -300,6 +313,61 @@ namespace Frostebite.ElasticGitStorage.Editor
             }
 
             EditorGUILayout.EndHorizontal();
+        }
+
+        // =================================================================
+        // Section 3b: Platform Pointer Envelope
+        // =================================================================
+
+        void DrawPointerEnvelopeSection()
+        {
+            EditorGUILayout.LabelField("Platform Pointer Envelope", EditorStyles.boldLabel);
+            EditorGUI.indentLevel++;
+
+            EditorGUILayout.LabelField(
+                "Stores tracked LFS pointers as platform-lfs-pointer v1 envelopes so " +
+                "GitHub never rejects pushes with GH008. Works in the main repo or any submodule.");
+
+            EditorGUILayout.BeginHorizontal();
+
+            using (new EditorGUI.DisabledScope(_isBusy))
+            {
+                if (GUILayout.Button("Enable", GUILayout.Width(120)))
+                    EnablePointerEnvelope();
+
+                if (GUILayout.Button("Validate Setup", GUILayout.Width(140)))
+                    RunPointerValidation();
+            }
+
+            EditorGUILayout.EndHorizontal();
+
+            if (!string.IsNullOrEmpty(_pointerActionStatus))
+            {
+                MessageType msgType = _pointerActionStatus.StartsWith("Error")
+                    ? MessageType.Error
+                    : MessageType.Info;
+                EditorGUILayout.HelpBox(_pointerActionStatus, msgType);
+            }
+
+            if (!string.IsNullOrEmpty(_pointerStatusSummary))
+                EditorGUILayout.HelpBox(_pointerStatusSummary, MessageType.None);
+
+            if (_pointerValidationResults != null)
+            {
+                foreach (string result in _pointerValidationResults)
+                {
+                    MessageType msgType;
+                    if (result.StartsWith("[PASS]"))
+                        msgType = MessageType.Info;
+                    else if (result.StartsWith("[WARN]"))
+                        msgType = MessageType.Warning;
+                    else
+                        msgType = MessageType.Error;
+                    EditorGUILayout.HelpBox(result, msgType);
+                }
+            }
+
+            EditorGUI.indentLevel--;
         }
 
         // =================================================================
@@ -511,6 +579,112 @@ namespace Frostebite.ElasticGitStorage.Editor
             _cfgPullMainValue = GitConfigHelper.GetConfig(k_CfgPullMain) ?? "(not set)";
             _cfgPushMainValue = GitConfigHelper.GetConfig(k_CfgPushMain) ?? "(not set)";
             _cfgWriteAllValue = GitConfigHelper.GetConfig(k_CfgWriteAll) ?? "(not set)";
+            _cfgFilterProcessValue = GitConfigHelper.GetConfig(k_CfgFilterProcess) ?? "(not set)";
+            _cfgPointerFormatValue = GitConfigHelper.GetConfig(k_CfgPointerFormat) ?? "(not set)";
+        }
+
+        // -----------------------------------------------------------------
+        // Helpers — Platform Pointer Envelope
+        // -----------------------------------------------------------------
+
+        void EnablePointerEnvelope()
+        {
+            string repoRoot = GitConfigHelper.GetRepoRoot();
+            if (string.IsNullOrEmpty(repoRoot))
+            {
+                _pointerActionStatus = "Error: cannot determine repository root.";
+                return;
+            }
+
+            string binFolder = GetPackageBinPath();
+            string binaryPath = GitConfigHelper.FindBinary(binFolder);
+            if (string.IsNullOrEmpty(binaryPath))
+            {
+                _pointerActionStatus = "Error: elastic-git-storage binary not found. Install it first.";
+                return;
+            }
+
+            if (!EditorUtility.DisplayDialog(
+                    "Enable Platform Pointer Envelope",
+                    "Enable platform pointer envelopes in:\n" + repoRoot +
+                    "\n\nThis configures the git filter driver, installs the chained " +
+                    "pre-push hook, and converts tracked LFS pointer blobs in the index " +
+                    "to platform-lfs-pointer v1 envelopes in one commit. The working " +
+                    "tree is not modified.",
+                    "Enable",
+                    "Cancel"))
+            {
+                return;
+            }
+
+            string compression = k_CompressionOptions[_compressionIndex];
+            var (exitCode, stdout, stderr) = GitConfigHelper.EnablePlatformPointers(
+                binaryPath,
+                repoRoot,
+                _storagePath,
+                _pushPath,
+                compression,
+                _writeAll);
+
+            if (exitCode != 0)
+            {
+                string detail = !string.IsNullOrEmpty(stderr) ? stderr.Trim() : stdout?.Trim();
+                _pointerActionStatus = "Error: enable failed" +
+                    (string.IsNullOrEmpty(detail) ? "" : ("\n" + detail));
+                Debug.LogError(_pointerActionStatus);
+                return;
+            }
+
+            _pointerActionStatus = "Enabled successfully.\n" +
+                (string.IsNullOrEmpty(stdout) ? "" : stdout.Trim());
+            RefreshConfigDisplay();
+            RunPointerValidation();
+        }
+
+        void RunPointerValidation()
+        {
+            string repoRoot = GitConfigHelper.GetRepoRoot();
+            if (string.IsNullOrEmpty(repoRoot))
+            {
+                _pointerActionStatus = "Error: cannot determine repository root.";
+                return;
+            }
+
+            string binFolder = GetPackageBinPath();
+            string binaryPath = GitConfigHelper.FindBinary(binFolder);
+            if (string.IsNullOrEmpty(binaryPath))
+            {
+                _pointerActionStatus = "Error: elastic-git-storage binary not found.";
+                return;
+            }
+
+            string error;
+            PointerEnvelopeStatus status = GitConfigHelper.ValidatePlatformPointers(binaryPath, repoRoot, out error);
+            if (status == null)
+            {
+                _pointerStatusSummary = null;
+                _pointerValidationResults = new[] { "Error: " + (error ?? "validate failed") };
+                return;
+            }
+
+            _pointerStatusSummary =
+                $"Enabled: {status.enabled}  |  Hook: {status.hookInstalled}  |  Store: {status.storeConfigured}\n" +
+                $"Tracked LFS files: {status.trackedLfsFiles}  |  " +
+                $"Envelope index blobs: {status.envelopeIndexBlobs}  |  " +
+                $"Standard index blobs: {status.standardIndexBlobs}\n" +
+                $"Worktree hydrated: {status.hydratedWorktreeFiles}  |  " +
+                $"Pointers: {status.unhydratedWorktreePointers}  |  " +
+                $"Missing: {status.missingWorktreeFiles}";
+
+            var results = new System.Collections.Generic.List<string>();
+            if (status.results != null)
+            {
+                foreach (var result in status.results)
+                {
+                    results.Add($"[{result.status}] {result.message}");
+                }
+            }
+            _pointerValidationResults = results.ToArray();
         }
 
         void ApplyConfiguration()

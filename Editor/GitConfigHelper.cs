@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using UnityEngine;
 using Debug = UnityEngine.Debug;
 
@@ -174,6 +175,132 @@ namespace Frostebite.ElasticGitStorage.Editor
         }
 
         // -------------------------------------------------------------------
+        // Platform pointer envelope
+        // -------------------------------------------------------------------
+
+        /// <summary>
+        /// Runs <c>elastic-git-storage enable --repo ...</c> to configure the
+        /// filter driver, install the envelope-aware pre-push hook, and
+        /// convert existing tracked pointer blobs in the index to the
+        /// platform-lfs-pointer v1 envelope.
+        /// </summary>
+        public static (int exitCode, string stdout, string stderr) EnablePlatformPointers(
+            string binaryPath,
+            string repoPath,
+            string basedir,
+            string pushdir,
+            string compression,
+            bool writeAll)
+        {
+            if (string.IsNullOrEmpty(binaryPath) || !File.Exists(binaryPath))
+                return (-1, null, "elastic-git-storage binary not found");
+
+            string targetRepo = string.IsNullOrEmpty(repoPath) ? ProjectRoot : repoPath;
+            var args = new StringBuilder();
+            args.Append("enable --repo ").Append(QuoteArgument(targetRepo));
+            if (!string.IsNullOrEmpty(basedir))
+            {
+                args.Append(" --basedir ").Append(QuoteArgument(basedir));
+                if (!string.IsNullOrEmpty(pushdir))
+                    args.Append(" --pushdir ").Append(QuoteArgument(pushdir));
+                if (!string.IsNullOrEmpty(compression) && compression != "none")
+                    args.Append(" --compression ").Append(QuoteArgument(compression));
+            }
+            if (writeAll)
+                args.Append(" --writeall");
+
+            return RunProcess(binaryPath, args.ToString(), targetRepo, 120000);
+        }
+
+        /// <summary>
+        /// Runs <c>elastic-git-storage validate --repo ... --json</c> and
+        /// parses the JSON status report. Returns null and sets
+        /// <paramref name="error"/> on failure.
+        /// </summary>
+        public static PointerEnvelopeStatus ValidatePlatformPointers(
+            string binaryPath,
+            string repoPath,
+            out string error)
+        {
+            error = null;
+            if (string.IsNullOrEmpty(binaryPath) || !File.Exists(binaryPath))
+            {
+                error = "elastic-git-storage binary not found";
+                return null;
+            }
+
+            string targetRepo = string.IsNullOrEmpty(repoPath) ? ProjectRoot : repoPath;
+            string args = "validate --repo " + QuoteArgument(targetRepo) + " --json";
+            var (exitCode, stdout, stderr) = RunProcess(binaryPath, args, targetRepo, 120000);
+            if (string.IsNullOrEmpty(stdout))
+            {
+                error = string.IsNullOrEmpty(stderr)
+                    ? $"validate failed with exit code {exitCode}"
+                    : stderr.Trim();
+                return null;
+            }
+            try
+            {
+                return JsonUtility.FromJson<PointerEnvelopeStatus>(stdout);
+            }
+            catch (Exception ex)
+            {
+                error = $"Unable to parse validate JSON: {ex.Message}";
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Quotes one argument for the .NET ProcessStartInfo.Arguments string.
+        /// </summary>
+        public static string QuoteArgument(string value)
+        {
+            if (value == null)
+                return "\"\"";
+            if (value.Length == 0)
+                return "\"\"";
+
+            bool needsQuotes = false;
+            foreach (char c in value)
+            {
+                if (char.IsWhiteSpace(c) || c == '"')
+                {
+                    needsQuotes = true;
+                    break;
+                }
+            }
+            if (!needsQuotes)
+                return value;
+
+            var sb = new StringBuilder();
+            sb.Append('"');
+            int backslashes = 0;
+            for (int i = 0; i < value.Length; i++)
+            {
+                char c = value[i];
+                if (c == '\\')
+                {
+                    backslashes++;
+                }
+                else if (c == '"')
+                {
+                    sb.Append('\\', backslashes * 2 + 1);
+                    sb.Append('"');
+                    backslashes = 0;
+                }
+                else
+                {
+                    sb.Append('\\', backslashes);
+                    backslashes = 0;
+                    sb.Append(c);
+                }
+            }
+            sb.Append('\\', backslashes * 2);
+            sb.Append('"');
+            return sb.ToString();
+        }
+
+        // -------------------------------------------------------------------
         // Process runner
         // -------------------------------------------------------------------
 
@@ -298,5 +425,29 @@ namespace Frostebite.ElasticGitStorage.Editor
 
             return string.IsNullOrEmpty(output) ? null : output;
         }
+    }
+
+    [Serializable]
+    public class PointerEnvelopeStatus
+    {
+        public string repo;
+        public bool enabled;
+        public bool filterConfigured;
+        public bool hookInstalled;
+        public bool storeConfigured;
+        public int trackedLfsFiles;
+        public int envelopeIndexBlobs;
+        public int standardIndexBlobs;
+        public int hydratedWorktreeFiles;
+        public int unhydratedWorktreePointers;
+        public int missingWorktreeFiles;
+        public PointerEnvelopeValidationResult[] results;
+    }
+
+    [Serializable]
+    public class PointerEnvelopeValidationResult
+    {
+        public string status;
+        public string message;
     }
 }
