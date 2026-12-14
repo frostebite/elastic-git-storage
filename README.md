@@ -34,11 +34,12 @@ https://github.com/frostebite/elastic-git-storage.git#v0.0.7
 
 Open **Window > elastic-git-storage** to access the setup tool.
 
-The window has four sections:
+The window has these sections:
 
 - **Status** — Shows whether the binary is installed, its version, and your platform
 - **Install / Update Binary** — Click **Check Latest** then **Download & Install** to fetch the correct binary for your OS directly from GitHub Releases
 - **Git Configuration** — View current config, set your storage path, choose compression, and toggle advanced options. Click **Apply Configuration** to write all git config entries automatically
+- **Platform Pointer Envelope** — Click **Enable** to run the one-command per-repo setup (filter driver, chained pre-push hook, and index-only conversion commit), or **Validate Setup** to call `elastic-git-storage validate --json` and see the results
 - **Validation** — Click **Validate** to check that your binary, paths, and git config are all correct
 
 ### Quick Setup (3 clicks)
@@ -48,6 +49,115 @@ The window has four sections:
 3. Set your **Storage Path** (the folder where LFS objects will be stored), then click **Apply Configuration**
 
 You're done. Git LFS will now use elastic-git-storage for all large file transfers.
+
+---
+
+## Platform-native pointer envelope (one-command adoption)
+
+GitHub's server-side pre-receive hook scans newly pushed blobs for standard
+Git LFS pointers (`version https://git-lfs.github.com/spec/v1`) and rejects
+pushes whose objects are not in GitHub's LFS store (`GH008`). When LFS objects
+live in the platform store, GitHub never has them.
+
+`elastic-git-storage` can store tracked LFS pointers in a platform-native
+envelope instead:
+
+```
+platform-lfs-pointer v1
+oid sha256:<64 hex>
+size <bytes>
+```
+
+GitHub's pointer detector does not classify this envelope as a Git LFS pointer,
+while git-lfs and this tool can still read and materialize the object. The
+oid/size payload and any extension lines are preserved losslessly. Existing
+standard pointers remain readable forever; non-pointer content passes through
+unchanged.
+
+### Enable in one command
+
+Run from a repository root (or pass `--repo`). The same command works for the
+main repository and for any submodule checkout:
+
+```bash
+elastic-git-storage enable --repo <repo-or-submodule-path>
+```
+
+If the platform transfer agent is not configured yet, include the store
+directory in the same command:
+
+```bash
+elastic-git-storage enable --repo <path> --basedir "GameLfsWebDav:"
+elastic-git-storage enable --repo <path> --basedir "D:/LFS/Store" --pushdir "D:/LFS/Push" --compression lz4 --writeall
+```
+
+`enable` does all of the following:
+
+1. Writes the per-repo git filter settings:
+   `filter.lfs.process` -> `<binary> filter-process`,
+   `filter.lfs.clean` -> `<binary> filter-clean -- %f`,
+   `filter.lfs.smudge` -> `<binary> filter-smudge -- %f`,
+   `filter.lfs.required=true`, and the marker
+   `elasticgitstorage.pointerformat=envelope`. Existing `.gitattributes`
+   patterns (`filter=lfs`) work unchanged in any repo.
+2. Installs an envelope-aware `pre-push` hook in the repository's hooks
+   directory. Any existing pre-push hook is preserved and chained; the new hook
+   scans pushed commits for envelope pointers and uploads their objects to the
+   platform push store (verifying size and SHA-256 first).
+3. Converts existing tracked LFS pointer blobs in the index from standard
+   pointers to envelopes and commits that conversion as one commit
+   (`chore(lfs): convert tracked LFS pointers to platform envelope format`).
+   The working tree is not modified; with the filter active, `git status` stays
+   clean. The operation is idempotent, and it refuses to run if the index
+   already has unrelated staged changes or unmerged entries.
+
+If `--basedir` is supplied, `enable` also configures
+`lfs.standalonetransferagent=elastic-git-storage` and the custom-transfer
+path/args, and sets `lfs.url`/`lfs.endpoint` to `invalid://localhost:0` so
+objects are never sent to GitHub LFS. If `--basedir` is omitted, existing
+transfer-agent settings are preserved.
+
+### Filter driver behavior
+
+- `filter-process` is a long-running Git filter-process driver in Go. It starts
+  one `git-lfs filter-process` child and proxies the filter protocol. On clean,
+  a standard pointer emitted by git-lfs is rewritten to
+  `platform-lfs-pointer v1`; on smudge, an envelope pointer is rewritten back
+  to a standard pointer before git-lfs materializes the object. Legacy standard
+  pointers, envelope pointers on the wrong direction, and non-pointer content
+  pass through unchanged. Large non-pointer content is streamed without
+  buffering.
+- `filter-clean [pathname]` and `filter-smudge [pathname]` are one-shot
+  equivalents for tooling and fallback configuration.
+
+### Hydrate, validate, and update existing checkouts
+
+```bash
+# Download missing objects and materialize all tracked LFS files
+# (recognises both standard pointers and envelopes; verifies size+SHA-256)
+elastic-git-storage hydrate --repo <path> [--basedir <store>] [--dry-run]
+
+# Show setup status and counts (enabled, hook, store, envelope vs standard
+# index blobs, hydrated/unhydrated worktree files); exit 1 on FAIL
+elastic-git-storage validate --repo <path> [--json]
+# status is an alias for validate
+
+# Pre-push uploader (normally invoked by the installed hook)
+elastic-git-storage pre-push --repo <path>
+```
+
+Repositories that have not run `enable` keep their existing `git lfs`
+behavior. `enable` and `hydrate` can be run on a main repo or any submodule;
+`validate --json` is the machine-readable surface consumed by the Unity Editor
+window's **Platform Pointer Envelope** section.
+
+### Follow-up wiring for CI
+
+The tool-side capability is self-contained. CI automation that wants to adopt
+envelopes must call `elastic-git-storage enable --repo <checkout>` (or run
+`hydrate` after checkout) on each repo/submodule; see the follow-up anchors in
+the repository handoff/finding rather than duplicating git filter setup in
+workflow YAML.
 
 ---
 
@@ -174,6 +284,15 @@ Notes:
   - Push path precedence: --pushdir flag > git config lfs.folderstore.push > resolved pull path
   - Main-remote fallbacks: flags override git config lfs.folderstore.pullmain / lfs.folderstore.pushmain
   - Custom transfer arguments are normally set via git config at lfs.customtransfer.<name>.args
+
+Subcommands:
+  enable [--repo <path>] [--basedir <dir>] [--pushdir <dir>] [--compression none|zip|lz4] [--writeall]
+  hydrate [--repo <path>] [--basedir <dir>] [--pushdir <dir>] [--dry-run]
+  validate [--repo <path>] [--json]    (alias: status)
+  pre-push [--repo <path>]             (git pre-push hook entry point)
+  filter-process                      (git filter.lfs.process driver)
+  filter-clean [pathname]             (one-shot clean filter)
+  filter-smudge [pathname]            (one-shot smudge filter)
 ```
 
 ## Notes

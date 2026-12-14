@@ -73,6 +73,13 @@ func init() {
 	RootCmd.Flags().BoolVarP(&printVersion, "version", "", false, "Print version")
 	RootCmd.SetUsageFunc(usageCommand)
 
+	RootCmd.AddCommand(filterProcessCmd())
+	RootCmd.AddCommand(filterCleanCmd())
+	RootCmd.AddCommand(filterSmudgeCmd())
+	RootCmd.AddCommand(enableCmd())
+	RootCmd.AddCommand(validateCmd())
+	RootCmd.AddCommand(hydrateCmd())
+	RootCmd.AddCommand(prePushCmd())
 }
 
 func usageCommand(cmd *cobra.Command) error {
@@ -91,8 +98,19 @@ Options:
   --writeall   Write to all push destinations instead of stopping on first success
   --version    Report the version number and exit
 
+Subcommands:
+  enable [--repo <path>] [--basedir <dir>] [--pushdir <dir>] [--compression none|zip|lz4] [--writeall]
+       Configure platform pointer envelopes, install the pre-push hook, and
+       convert tracked LFS pointer blobs in the index in one commit.
+  hydrate [--repo <path>] [--basedir <dir>] [--pushdir <dir>] [--dry-run]
+  validate [--repo <path>] [--json]    (alias: status)
+  pre-push [--repo <path>]             (git pre-push hook entry point)
+  filter-process                      (git filter.lfs.process driver)
+  filter-clean [pathname]             (one-shot clean filter)
+  filter-smudge [pathname]            (one-shot smudge filter)
+
 Note:
-  This tool should only be called by git-lfs as documented in Custom Transfers:
+  With no subcommand, this tool is called by git-lfs as documented in Custom Transfers:
   https://github.com/git-lfs/git-lfs/blob/master/docs/custom-transfers.md
 
   The arguments should be provided via gitconfig at lfs.customtransfer.<name>.args
