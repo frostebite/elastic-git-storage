@@ -28,7 +28,7 @@ func enableCmd() *cobra.Command {
 		Long: `Configures the git filter driver (filter.lfs.process/clean/smudge),
 installs the envelope-aware pre-push hook (chaining any existing hook), and
 atomically converts existing tracked LFS pointer blobs in the index to
-platform-lfs-pointer v1 envelopes in one commit without touching the working
+platform-lfs-pointer v2 envelopes in one commit without touching the working
 tree.
 
 Run from a repository root or pass --repo <path>. The same command works for

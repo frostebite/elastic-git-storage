@@ -13,7 +13,7 @@ import (
 const (
 	testOid = "3733cd977ff8eb18b987357e22ced99f46097f31ecb239e878ae63760e83e4d5"
 	stdPtr  = "version https://git-lfs.github.com/spec/v1\noid sha256:" + testOid + "\nsize 5\n"
-	envPtr  = "platform-lfs-pointer v1\noid sha256:" + testOid + "\nsize 5\n"
+	envPtr  = "platform-lfs-pointer v2\noid-sha256 " + testOid + "\nsize 5\n"
 )
 
 func appendBlock(t *testing.T, buf *bytes.Buffer, payloads ...[]byte) {
