@@ -16,9 +16,10 @@ import (
 	"github.com/sinbad/lfs-folderstore/util"
 )
 
-// LocalObjectPath returns the git-lfs object store path for oid under gitDir.
-func LocalObjectPath(gitDir, oid string) string {
-	return filepath.Join(gitDir, "lfs", "objects", oid[0:2], oid[2:4], oid)
+// LocalObjectPath returns the git-lfs object store path for oid under the
+// repository's common git directory (shared by all linked worktrees).
+func LocalObjectPath(commonGitDir, oid string) string {
+	return filepath.Join(commonGitDir, "lfs", "objects", oid[0:2], oid[2:4], oid)
 }
 
 // VerifyObjectFile checks a local object file's size and SHA-256 against the

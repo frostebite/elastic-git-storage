@@ -11,6 +11,7 @@ import (
 	"io"
 	"io/ioutil"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -656,6 +657,81 @@ func calculateFileHash(t *testing.T, filepath string) string {
 	assert.Nil(t, err)
 
 	return hex.EncodeToString(hasher.Sum(nil))
+}
+
+func TestGitDirResolvesCommonDirInLinkedWorktree(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	root := t.TempDir()
+	global := filepath.Join(root, "empty-gitconfig")
+	if err := os.WriteFile(global, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", global)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_TERMINAL_PROMPT", "0")
+
+	run := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	mainDir := filepath.Join(root, "main")
+	if err := os.MkdirAll(mainDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	run(mainDir, "init", "-q")
+	run(mainDir, "config", "user.email", "test@example.com")
+	run(mainDir, "config", "user.name", "Test")
+	run(mainDir, "config", "commit.gpgsign", "false")
+	if err := os.WriteFile(filepath.Join(mainDir, "a.txt"), []byte("a"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	run(mainDir, "add", "a.txt")
+	run(mainDir, "commit", "-qm", "init")
+
+	wtDir := filepath.Join(root, "wt")
+	run(mainDir, "worktree", "add", "-q", "-b", "wtbranch", wtDir)
+
+	oldwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(wtDir); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chdir(oldwd)
+
+	got, err := gitDir()
+	if err != nil {
+		t.Fatalf("gitDir in linked worktree: %v", err)
+	}
+	wantRaw := run(wtDir, "rev-parse", "--git-common-dir")
+	if !filepath.IsAbs(wantRaw) {
+		wantRaw = filepath.Join(wtDir, wantRaw)
+	}
+	want, err := absPath(wantRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Clean(got) != filepath.Clean(want) {
+		t.Fatalf("gitDir() = %q, want common dir %q", got, want)
+	}
+	wtGitIDRaw := run(wtDir, "rev-parse", "--absolute-git-dir")
+	wtGitDir, err := absPath(wtGitIDRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Clean(got) == filepath.Clean(wtGitDir) {
+		t.Fatalf("gitDir() returned worktree-specific gitdir %q instead of common dir", got)
+	}
 }
 
 func TestRetrieveScript(t *testing.T) {
