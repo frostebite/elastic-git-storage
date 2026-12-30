@@ -152,6 +152,9 @@ func Hydrate(opts HydrateOptions) (HydrateResult, error) {
 			g = &oidGroup{size: t.ptr.Size}
 			groups[t.ptr.Oid] = g
 		}
+		if t.ptr.Size != g.size {
+			return res, fmt.Errorf("conflicting pointer sizes for object %s", t.ptr.Oid)
+		}
 		g.tasks = append(g.tasks, t)
 	}
 	oids := make([]string, 0, len(groups))
@@ -160,6 +163,12 @@ func Hydrate(opts HydrateOptions) (HydrateResult, error) {
 	}
 	sort.Strings(oids)
 
+	// One missing object must not strand hundreds of independent, valid
+	// objects. Preserve the first error for CI classification, keep going
+	// through the local cache, and bound remote work during a store outage.
+	const maxConsecutiveFailures, maxFailures = 3, 8
+	var firstFailure error
+	var consecutiveFailures, unavailable int
 	for _, oid := range oids {
 		g := groups[oid]
 		localPath := service.LocalObjectPath(gd, oid)
@@ -175,16 +184,30 @@ func Hydrate(opts HydrateOptions) (HydrateResult, error) {
 				res.WouldDownload++
 				logf(fmt.Sprintf("would download %s (%d bytes)", oid, g.size))
 			} else {
-				if storeErr != nil {
-					return res, fmt.Errorf("object %s missing locally and no pull store is configured: %w", oid, storeErr)
+				if consecutiveFailures >= maxConsecutiveFailures || unavailable >= maxFailures {
+					unavailable++
+					continue
 				}
-				logf(fmt.Sprintf("downloading %s (%d bytes)", oid, g.size))
-				if err := service.DownloadObject(storeCfg.PullDir, gd, oid, g.size, localPath); err != nil {
-					return res, err
+				err := storeErr
+				if err != nil {
+					err = fmt.Errorf("object %s missing locally and no pull store is configured: %w", oid, err)
+				} else {
+					logf(fmt.Sprintf("downloading %s (%d bytes)", oid, g.size))
+					err = service.DownloadObject(storeCfg.PullDir, gd, oid, g.size, localPath)
+					if err == nil {
+						err = service.VerifyObjectFile(localPath, oid, g.size)
+					}
 				}
-				if err := service.VerifyObjectFile(localPath, oid, g.size); err != nil {
-					return res, fmt.Errorf("downloaded object %s failed verification: %w", oid, err)
+				if err != nil {
+					if firstFailure == nil {
+						firstFailure = err
+					}
+					consecutiveFailures++
+					unavailable++
+					logf(fmt.Sprintf("unavailable object %s (%d path(s))", oid, len(g.tasks)))
+					continue
 				}
+				consecutiveFailures = 0
 				res.ObjectsDownloaded++
 			}
 		}
@@ -195,16 +218,16 @@ func Hydrate(opts HydrateOptions) (HydrateResult, error) {
 				logf(fmt.Sprintf("would materialize %s", t.path))
 				continue
 			}
-			if needDownload {
-				// Already handled above; unreachable here because non-dry
-				// path returned on error or downloaded the object.
-			}
 			if err := materializeFile(repoRoot, t.path, localPath, t.mode); err != nil {
 				return res, err
 			}
 			res.Materialized++
 			logf(fmt.Sprintf("materialized %s", t.path))
 		}
+	}
+	if firstFailure != nil {
+		logf(fmt.Sprintf("partial hydration: materialized=%d unresolved_objects=%d", res.Materialized, unavailable))
+		return res, firstFailure
 	}
 	return res, nil
 }
