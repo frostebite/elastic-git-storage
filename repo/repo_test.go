@@ -761,3 +761,68 @@ func extractOid(ptr string) string {
 	}
 	return ""
 }
+
+func TestHydrateResumesAfterMissingObjectWithAliases(t *testing.T) {
+	r := newTestRepo(t)
+	r.addCommitAttributes()
+	store := t.TempDir()
+	missing, available := []byte("alpha"), []byte("beta")
+	missingOID, missingPtr := makePointer(pointer.FormatEnvelope, missing)
+	availableOID, availablePtr := makePointer(pointer.FormatStandard, available)
+	if missingOID >= availableOID {
+		t.Fatal("fixture must encounter the missing object first")
+	}
+	for _, path := range []string{"first.bin", "alias.bin"} {
+		r.addPointerToIndex(path, missingPtr, nil)
+		r.writeFile(path, missingPtr, 0644)
+	}
+	r.addPointerToIndex("later.bin", availablePtr, nil)
+	writeStoreObject(t, store, availableOID, available)
+	opts := HydrateOptions{RepoPath: r.dir, BaseDir: store}
+	result, err := Hydrate(opts)
+	if err == nil || !strings.Contains(err.Error(), missingOID) || result.Materialized != 1 {
+		t.Fatalf("expected one successful path and exact missing object: %+v %v", result, err)
+	}
+	for path, want := range map[string][]byte{"first.bin": missingPtr, "alias.bin": missingPtr, "later.bin": available} {
+		if got, err := os.ReadFile(filepath.Join(r.dir, path)); err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("unexpected path %s: %q %v", path, got, err)
+		}
+	}
+	writeStoreObject(t, store, missingOID, missing)
+	result, err = Hydrate(opts)
+	if err != nil || result.Materialized != 2 || result.ObjectsDownloaded != 1 || result.AlreadyHydrated != 1 {
+		t.Fatalf("retry should only hydrate the missing aliases: %+v %v", result, err)
+	}
+}
+
+func TestHydrateOutageBoundsDownloadsAndStillRestoresLocalCache(t *testing.T) {
+	r := newTestRepo(t)
+	r.addCommitAttributes()
+	var lastOID, lastPath string
+	var content []byte
+	for n := 0; n < 12; n++ {
+		data := []byte(fmt.Sprintf("asset-%d", n))
+		path := fmt.Sprintf("%d.bin", n)
+		oid, ptr := makePointer(pointer.FormatEnvelope, data)
+		r.addPointerToIndex(path, ptr, nil)
+		r.writeFile(path, ptr, 0644)
+		if oid > lastOID {
+			lastOID, lastPath, content = oid, path, data
+		}
+	}
+	// The cache hit sorts after every cold miss.
+	writeStoreObject(t, filepath.Join(r.dir, ".git", "lfs", "objects"), lastOID, content)
+	var attempts int
+	opts := HydrateOptions{RepoPath: r.dir, BaseDir: t.TempDir(), Logger: func(msg string) {
+		if strings.HasPrefix(msg, "downloading ") {
+			attempts++
+		}
+	}}
+	result, err := Hydrate(opts)
+	if err == nil || attempts != 3 || result.ObjectsPresent != 1 || result.Materialized != 1 {
+		t.Fatalf("expected bounded outage and one cached asset: attempts=%d %+v %v", attempts, result, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(r.dir, lastPath)); err != nil || !bytes.Equal(got, content) {
+		t.Fatalf("cached asset was not restored: %q %v", got, err)
+	}
+}
